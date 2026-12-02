@@ -83,20 +83,29 @@ test('neglected watering lowers care and the harvest grade', t => {
 });
 
 test('economy: shop tiers, buying, selling, cooking, and room meals use real stock', t => {
-  const { w, clock } = setup(t);
+  const { dir, w, clock } = setup(t);
   assert.throws(() => w.act({ action: 'buy', item: 'seed:tomato' }), /商店里没有/, 'tier 1 seeds stay locked');
   const bought = w.act({ action: 'buy', item: 'seed:radish', qty: 2 }); assert.equal(w.snapshot().shells, 40);
   assert.match(bought.text, /去镇上集市/); assert.equal(bought.world.location, 'away'); assert.equal(bought.world.outing.purpose, 'market');
   assert.throws(() => w.act({ action: 'plant', area: 'farm', species: 'rice' }), /出门/, 'no field work while in town');
   assert.equal(w.act({ action: 'recall' }).text, '从集市回来了');
   assert.throws(() => w.act({ action: 'buy', item: 'plot:farm' }), /贝壳不够/);
-  assert.equal(w.roomActivity('rice'), '想吃白米饭，但电饭煲空了'); assert.ok(w.snapshot().cravings.rice);
+  // 房间动画只是动画：饱着的时候看一眼电饭煲，不扣饭、不刷饱食。
+  assert.equal(w.roomActivity('rice'), '看了看电饭煲，还不饿');
+  assert.equal(w.snapshot().cravings.rice, undefined);
   w.act({ action: 'plant', area: 'farm', species: 'rice' }); grow(w, clock, 'farm', 0, 40 * M);
   w.act({ action: 'harvest', area: 'farm', slot: 0 });
   w.act({ action: 'cook' });
   let view = w.snapshot();
-  assert.equal(view.items['rice-bowl'], 2); assert.equal(view.items.bran, 1); assert.equal(view.cravings.rice, undefined);
-  w.roomActivity('rice'); assert.equal(w.snapshot().items['rice-bowl'], 1);
+  assert.equal(view.items['rice-bowl'], 2); assert.equal(view.items.bran, 1);
+  // 真饿到 30 以下，那一碗才算吃进肚子。
+  const saveFile = path.join(dir, 'world.json');
+  const saved = JSON.parse(fs.readFileSync(saveFile, 'utf8'));
+  saved.hunger = 20; saved.thirst = 100; saved.needsAt = clock.t;
+  fs.writeFileSync(saveFile, JSON.stringify(saved));
+  assert.equal(w.roomActivity('rice'), '在房间吃了一碗白米饭');
+  assert.equal(w.snapshot().items['rice-bowl'], 1);
+  assert.ok(w.snapshot().hunger > 30, 'eating actually fills her up');
   w.act({ action: 'plant', area: 'farm', species: 'radish' }); grow(w, clock, 'farm', 0, 30 * M);
   w.act({ action: 'harvest', area: 'farm', slot: 0 });
   const radish = w.snapshot().warehouse[0];
@@ -105,9 +114,72 @@ test('economy: shop tiers, buying, selling, cooking, and room meals use real sto
   assert.match(sold.text, /田园小摊/); assert.equal(w.snapshot().outing, null, 'selling at the stall needs no trip');
   view = w.snapshot();
   assert.equal(view.codex.found, 2, 'selling keeps codex records');
-  assert.equal(view.orders.length, 2);
+  assert.equal(view.orders.length, 6);
   assert.ok(w.act({ action: 'shop' }).shop.items.some(i => i.item === 'seed:rice'));
-  assert.equal(w.act({ action: 'codex' }).codex.total, 27);
+  assert.equal(w.act({ action: 'codex' }).codex.total, 37);
+});
+
+test('economy: plot upgrades cost shells, speed growth, and raise the star roll', t => {
+  const { dir, clock, make } = setup(t);
+  const w = make();
+  w.act({ action: 'visit', area: 'room' });
+  const file = path.join(dir, 'world.json');
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  raw.shells = 20000;
+  raw.seeds = { ...raw.seeds, carrot: [0] };
+  fs.writeFileSync(file, JSON.stringify(raw));
+  const w2 = make();
+  const before = w2.snapshot();
+  assert.deepEqual(before.farmLevels, [0, 0, 0, 0], 'plots start at Lv.0');
+  assert.equal(before.farm[0], null);
+  const upgrades = w2.act({ action: 'shop' }).shop.items.filter(i => i.item.startsWith('upgrade:'));
+  assert.equal(upgrades.length, 8, 'every farm/garden plot can be upgraded');
+  assert.equal(upgrades[0].price, 500);
+  w2.act({ action: 'plant', area: 'farm', slot: 0, species: 'carrot' });
+  const bought = w2.act({ action: 'buy', item: 'upgrade:farm:0' });
+  assert.match(bought.text, /升级到 Lv\.1/);
+  assert.equal(w2.snapshot().farmLevels[0], 1, 'the level sticks to the plot, not the crop');
+  w2.act({ action: 'recall' });
+  const after = w2.snapshot().farm[0];
+  assert.equal(after.level, 1);
+  assert.equal(after.speedBonus, 15);
+  assert.equal(after.starBonus, 6);
+  // Lv.1 carrot: 2 400 000 / 1.15 ≈ 2 087 000 ms per stage, so 2.1M finishes a stage the Lv.0 plot would still be growing through.
+  w2.act({ action: 'water', area: 'farm', slot: 0 });
+  clock.t += 2100000;
+  assert.equal(w2.snapshot().farm[0].stage, 1, 'upgraded plot grows faster');
+  assert.throws(() => w2.act({ action: 'buy', item: 'upgrade:garden:99' }), /商店里没有/);
+});
+
+test('hunger and thirst drain, and she eats and drinks on her own below 30', t => {
+  const { dir, clock, make } = setup(t);
+  const w = make();
+  w.act({ action: 'visit', area: 'room' });
+  const file = path.join(dir, 'world.json');
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  raw.hunger = 100; raw.thirst = 100; raw.needsAt = clock.t;
+  fs.writeFileSync(file, JSON.stringify(raw));
+  const w2 = make();
+  assert.equal(w2.snapshot().hunger, 100);
+  assert.equal(w2.snapshot().thirst, 100);
+  clock.t += 8 * H;
+  const low = w2.snapshot();
+  assert.ok(low.hunger <= 20, 'hunger drains to ' + low.hunger);
+  assert.ok(low.thirst <= 10, 'thirst drains to ' + low.thirst);
+  w2.tick();
+  const craving = w2.snapshot();
+  assert.ok(craving.cravings.rice || craving.cravings.tea, 'no stock still makes her crave it');
+  // 放一份饭和一杯茶进去，下次 tick 她会自己吃
+  const save = JSON.parse(fs.readFileSync(file, 'utf8'));
+  save.items['rice-bowl'] = 1; save.items['flower-tea'] = 1;
+  fs.writeFileSync(file, JSON.stringify(save));
+  const w3 = make();
+  const fed = w3.tick();
+  assert.match(fed.text, /白米饭/);
+  const after = w3.snapshot();
+  assert.equal(after.items['rice-bowl'], undefined, 'the bowl was really eaten');
+  assert.equal(after.items['flower-tea'], undefined, 'the tea was really drunk');
+  assert.ok(after.hunger > 30 && after.thirst > 30);
 });
 
 test('v1 saves migrate to v2 with items, plots and codex entries', t => {
@@ -166,6 +238,22 @@ test('service: brief replaces raw JSON, room meals consume stock, and planning i
   const observed = await s.tool({ target: 'world', action: 'observe' });
   assert.match(observed.brief, /贝壳 60/); assert.match(observed.brief, /心境：心情不错/);
   assert.equal(observed.world.farm, undefined, 'tool replies stay compact');
+  // 房间动画只是动画：饱着的时候看一眼电饭煲，不扣饭、不记馋。
+  s.room.updateRoom({ activity: 'rice', phase: 'day', position: { x: 77, y: 76 } });
+  assert.ok(!s.world().world.cravings.rice, 'a full belly is not a craving');
+  // 真饿到 30 以下、家里又没有存货，才记下这份馋。
+  const worldFile = (function find(dirPath) {
+    for (const name of fs.readdirSync(dirPath)) {
+      const p = path.join(dirPath, name);
+      if (fs.statSync(p).isDirectory()) { const hit = find(p); if (hit) return hit; }
+      else if (name === 'world.json') return p;
+    }
+    return '';
+  })(path.join(dir, 'characters'));
+  const hungry = JSON.parse(fs.readFileSync(worldFile, 'utf8'));
+  hungry.hunger = 20; hungry.needsAt = clock;
+  fs.writeFileSync(worldFile, JSON.stringify(hungry));
+  s.room.updateRoom({ activity: 'idle', phase: 'day', position: { x: 77, y: 76 } });
   s.room.updateRoom({ activity: 'rice', phase: 'day', position: { x: 77, y: 76 } });
   assert.ok(s.world().world.cravings.rice, 'eating without stock becomes a craving');
   await s.tool({ target: 'world', action: 'auto', enabled: true });
