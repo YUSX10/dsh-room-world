@@ -151,6 +151,19 @@ test('economy: plot upgrades cost shells, speed growth, and raise the star roll'
   assert.throws(() => w2.act({ action: 'buy', item: 'upgrade:garden:99' }), /商店里没有/);
 });
 
+test('needs drain gradually across many short ticks instead of being rounded back to 100', t => {
+  const { clock, make } = setup(t);
+  const w = make();
+  w.act({ action: 'visit', area: 'room' });
+  assert.equal(w.snapshot().hunger, 100);
+  // 真实 tick 是每 15 秒一次。以前这里每次都 Math.round 回 100，再把 needsAt 刷新，
+  // 小数被反复抹掉，饿渴值永远停在 100 —— 这条用例就是钉住那个回归。
+  for (let i = 0; i < 480; i++) { clock.t += 15000; try { w.tick(); } catch {} }
+  const twoHours = w.snapshot();
+  assert.ok(twoHours.hunger < 85 && twoHours.hunger > 70, 'hunger after 2h: ' + twoHours.hunger);
+  assert.ok(twoHours.thirst < 80 && twoHours.thirst > 65, 'thirst after 2h: ' + twoHours.thirst);
+});
+
 test('hunger and thirst drain, and she eats and drinks on her own below 30', t => {
   const { dir, clock, make } = setup(t);
   const w = make();
